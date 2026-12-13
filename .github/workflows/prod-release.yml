@@ -12,10 +12,10 @@ concurrency:
 
 jobs:
   release:
-    # GitHub-hosted runners stopped starting jobs for this account on 2026-11-20; pc1 is the
-    # self-hosted runner (nixos_config home/features/development/repo-runners.nix). The build uses
+    # GitHub-hosted runners stopped starting jobs for this account on 2026-11-20; it runs on the
+    # self-hosted runners labelled ci, pc2 and pc3 (nixos_config home/features/development/repo-runners.nix). The build uses
     # the flake's dev shell, whose libdisplay-info is 0.3 (soname .so.3), as nixos_config expects.
-    runs-on: [self-hosted, pc1]
+    runs-on: [self-hosted, ci]
 
     permissions:
       contents: write
