@@ -14,7 +14,7 @@ jobs:
   release:
     # GitHub-hosted runners stopped starting jobs for this account on 2026-11-20; it runs on the
     # self-hosted runners labelled ci, pc2 and pc3 (nixos_config home/features/development/repo-runners.nix). The build uses
-    # the flake's dev shell, whose libdisplay-info is 0.3 (soname .so.3), as nixos_config expects.
+    # the flake's dev shell, whose libdisplay-info is 0.4 (soname .so.4), as nixos_config expects.
     runs-on: [self-hosted, ci]
 
     permissions:

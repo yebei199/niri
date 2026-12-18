@@ -58,13 +58,13 @@ sha256_nix="$(nix-prefetch-url --type sha256 "file://$(realpath "$tarball_path")
 
 needed="$(readelf -d "$stage_dir/bin/niri" | grep NEEDED)"
 
-# nixos_config's nixpkgs only ships a provider for libdisplay-info.so.3
-# (libdisplay-info_0_3); linking any other soname (e.g. Ubuntu noble's
+# The flake dev shell links libdisplay-info 0.4 (.so.4), the soname nixos_config's
+# nixpkgs ships as libdisplay-info; linking any other soname (e.g. Ubuntu noble's
 # libdisplay-info-dev apt package gives .so.1) leaves autoPatchelf unable to
 # resolve the dependency on the target machine (issue #4 rework F-001).
 libdisplay_info_sonames="$(printf '%s\n' "$needed" | grep -oE 'libdisplay-info\.so\.[0-9]+' | sort -u)"
-if [ "$libdisplay_info_sonames" != "libdisplay-info.so.3" ]; then
-    echo "error: bin/niri must link exactly libdisplay-info.so.3, found: ${libdisplay_info_sonames:-none}" >&2
+if [ "$libdisplay_info_sonames" != "libdisplay-info.so.4" ]; then
+    echo "error: bin/niri must link exactly libdisplay-info.so.4, found: ${libdisplay_info_sonames:-none}" >&2
     exit 1
 fi
 
