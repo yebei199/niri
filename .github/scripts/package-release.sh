@@ -16,11 +16,10 @@ if [ ! -x "$bin" ]; then
     exit 1
 fi
 
-sha7="$(git rev-parse --short=7 HEAD)"
 sha_full="$(git rev-parse HEAD)"
 dist_dir="dist"
 stage_dir="$dist_dir/stage"
-tarball_name="niri-prod-${sha7}-x86_64-linux.tar.xz"
+tarball_name="niri-${sha_full}-x86_64-linux.tar.xz"
 tarball_path="$dist_dir/$tarball_name"
 notes_path="$dist_dir/release-notes.md"
 
@@ -38,7 +37,9 @@ mkdir -p \
 install -Dm755 "$bin" "$stage_dir/bin/niri"
 # -s alone leaves .debug_gdb_scripts (a gdb auto-load note, not a symbol
 # table); remove it explicitly so no .debug_* section survives.
+"$bin" --version | grep -F "$sha_full"
 strip -s -R .debug_gdb_scripts "$stage_dir/bin/niri"
+install -Dm644 LICENSE "$stage_dir/share/licenses/niri/LICENSE"
 
 install -Dm755 resources/niri-session "$stage_dir/bin/niri-session"
 
@@ -74,7 +75,7 @@ fi
 glibc_version="$(objdump -T "$stage_dir/bin/niri" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1)"
 
 {
-    echo "- 源提交: \`$sha_full\`"
+    echo "- 上游源码 https://github.com/niri-wm/niri/tree/$sha_full"
     echo "- tarball: \`$tarball_name\`"
     echo "- sha256 (hex): \`$sha256_hex\`"
     echo "- sha256 (nix): \`$sha256_nix\`"
@@ -85,13 +86,6 @@ glibc_version="$(objdump -T "$stage_dir/bin/niri" | grep -oE 'GLIBC_[0-9.]+' | s
     echo "- 需要 glibc ≥ \`${glibc_version#GLIBC_}\`"
 } > "$notes_path"
 
-if [ -n "${GITHUB_OUTPUT:-}" ]; then
-    {
-        echo "sha7=$sha7"
-        echo "tarball_path=$tarball_path"
-        echo "notes_path=$notes_path"
-    } >> "$GITHUB_OUTPUT"
-fi
 
 echo "packaged $tarball_path"
 cat "$notes_path"

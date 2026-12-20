@@ -1,42 +1,59 @@
-name: Publish prod release tarball
+name: Publish upstream niri
 
 on:
   push:
-    branches:
-      - prod
+    branches: [prod]
+    paths: [.github/niri-rev]
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}
-  cancel-in-progress: true
+  group: niri-release
+  cancel-in-progress: false
 
 jobs:
   release:
-    # GitHub-hosted runners stopped starting jobs for this account on 2026-11-20; it runs on the
-    # self-hosted runners labelled ci, pc2 and pc3 (nixos_config home/features/development/repo-runners.nix). The build uses
-    # the flake's dev shell, whose libdisplay-info is 0.4 (soname .so.4), as nixos_config expects.
-    runs-on: [self-hosted, ci]
-
+    if: github.repository == 'yebei199/niri' && github.ref == 'refs/heads/prod'
+    runs-on: [self-hosted, pc3]
     permissions:
       contents: write
-
     steps:
       - uses: actions/checkout@v6
         with:
-          show-progress: false
+          persist-credentials: false
+          sparse-checkout: .github
 
-      - name: Build release
-        run: nix develop --command cargo build --release --locked
+      - name: Read upstream revision
+        id: source
+        run: |
+          rev=$(cat .github/niri-rev)
+          [[ $rev =~ ^[0-9a-f]{40}$ ]]
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
 
-      - name: Package release tarball
-        id: package
-        run: nix develop --command .github/scripts/package-release.sh
+      - uses: actions/checkout@v6
+        with:
+          repository: niri-wm/niri
+          ref: ${{ steps.source.outputs.rev }}
+          path: upstream
+          persist-credentials: false
+
+      - name: Build upstream
+        working-directory: upstream
+        env:
+          NIRI_BUILD_COMMIT: ${{ steps.source.outputs.rev }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$NIRI_BUILD_COMMIT"
+          heavy-run --disk nix develop --command cargo build --release --locked
+
+      - name: Package release
+        working-directory: upstream
+        run: nix develop --command bash ../.github/scripts/package-release.sh
 
       - name: Publish release
+        working-directory: upstream
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: prod-${{ steps.package.outputs.sha7 }}
+          REV: ${{ steps.source.outputs.rev }}
         run: >-
-          gh release create "$TAG" "${{ steps.package.outputs.tarball_path }}"
-          --repo "${{ github.repository }}" --target "${{ github.sha }}"
-          --title "$TAG" --notes-file "${{ steps.package.outputs.notes_path }}"
+          gh release create "upstream-$REV" dist/*.tar.xz
+          --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA"
+          --title "niri upstream $REV" --notes-file dist/release-notes.md

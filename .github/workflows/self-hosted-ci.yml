@@ -6,6 +6,7 @@ name: CI (self-hosted)
 # run code from other people's pull requests on a self-hosted machine.
 on:
   push:
+    branches-ignore: [prod]
   workflow_dispatch:
 
 concurrency:
