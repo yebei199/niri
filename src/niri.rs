@@ -4456,7 +4456,10 @@ impl Niri {
             origin.to_physical_precise_round(output_scale),
             &buffer,
             None,
-            None,
+            // Without this, the size also becomes the area to sample, so nothing is scaled.
+            Some(Rectangle::from_size(
+                (f64::from(tile), f64::from(tile)).into(),
+            )),
             Some((size, size).into()),
             Kind::Cursor,
         ) {

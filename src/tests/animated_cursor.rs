@@ -1,6 +1,8 @@
 use std::fs::File;
 
+use smithay::backend::renderer::element::Element;
 use smithay::input::pointer::CursorImageStatus;
+use smithay::utils::{Buffer, Physical, Scale, Size};
 use xshell::Shell;
 
 use super::Fixture;
@@ -18,6 +20,23 @@ fn pointer_count(state: &mut State, output: &smithay::output::Output) -> usize {
         })
         .unwrap();
     count
+}
+
+/// The part of the texture that the sprite samples, and the area it covers on screen.
+fn sprite_extent(
+    state: &mut State,
+    output: &smithay::output::Output,
+) -> (Size<f64, Buffer>, Size<i32, Physical>) {
+    let mut last = None;
+    state
+        .backend
+        .with_primary_renderer(|renderer| {
+            state.niri.render_pointer(renderer, output, &mut |elem| {
+                last = Some((elem.src().size, elem.geometry(Scale::from(1.)).size));
+            });
+        })
+        .unwrap();
+    last.unwrap()
 }
 
 #[test]
@@ -51,6 +70,13 @@ fn egl_animation_respects_native_visibility_and_output_ownership() -> anyhow::Re
     state.niri.redraw_queued_outputs(&mut state.backend);
     assert_eq!(pointer_count(state, &first), 2);
     assert_eq!(pointer_count(state, &second), 0);
+    // The whole tile is stretched to the configured size.
+    for (configured, expected) in [(0, 1), (48, 48)] {
+        state.niri.config.borrow_mut().cursor.animation_size = configured;
+        let (src, dst) = sprite_extent(state, &first);
+        assert_eq!(src, Size::from((1., 1.)));
+        assert_eq!(dst, Size::from((expected, expected)));
+    }
     state.niri.tablet_cursor_location = Some((5., 5.).into());
     assert_eq!(pointer_count(state, &first), 1);
     state.niri.tablet_cursor_location = None;
