@@ -6025,6 +6025,7 @@ impl Niri {
 
     pub fn send_frame_callbacks(&mut self, output: &Output, monitors_active: bool) {
         let _span = tracy_client::span!("Niri::send_frame_callbacks");
+        self.frame_companion(output);
 
         let state = self.output_state.get(output).unwrap();
         let sequence = state.frame_callback_sequence;

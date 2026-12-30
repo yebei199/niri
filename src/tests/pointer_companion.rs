@@ -144,6 +144,37 @@ fn pictures_follow_the_pointer_or_stay_on_the_screen() {
 }
 
 #[test]
+fn a_companion_hears_about_a_refresh_once_per_request() {
+    let (mut f, first, second) = fixture();
+    let mut c = Companion::attach(&mut f);
+    let frames = |c: &mut Companion| -> Vec<_> {
+        let heard = c.heard().into_iter();
+        heard.filter_map(|m| m.get("frame").cloned()).collect()
+    };
+    let draw = |f: &mut Fixture, output| f.niri().send_frame_callbacks(output, true);
+    draw(&mut f, &first);
+    assert!(frames(&mut c).is_empty());
+
+    f.niri().tablet_cursor_location = Some((5., 5.).into());
+    c.send(&mut f, b"{\"frame\": {}}\n");
+    draw(&mut f, &first);
+    f.niri().tablet_cursor_location = None;
+    draw(&mut f, &second);
+    assert!(frames(&mut c).is_empty());
+    draw(&mut f, &first);
+    draw(&mut f, &first);
+    let heard = frames(&mut c);
+    assert_eq!(heard.len(), 1);
+    assert!(heard[0]["next"].as_u64() >= heard[0]["t"].as_u64());
+
+    // The successor did not ask.
+    c.send(&mut f, b"{\"frame\": {}}\n");
+    let mut other = Companion::attach(&mut f);
+    draw(&mut f, &first);
+    assert!(frames(&mut other).is_empty());
+}
+
+#[test]
 fn applications_tablets_and_silence_win_over_pictures() {
     let (mut f, first, _) = fixture();
     let mut c = Companion::attach(&mut f);

@@ -46,6 +46,8 @@ pub struct PointerCompanion {
     clients: u64,
     layers: BTreeMap<u8, Layer>,
     told: Told,
+    /// The companion waits for the next refresh.
+    wants_frame: bool,
 }
 
 /// What the current companion already knows.
@@ -89,6 +91,7 @@ struct Message {
     bytes: usize,
     image: Option<Image>,
     clear: Option<Clear>,
+    frame: Option<Frame>,
 }
 #[derive(Deserialize)]
 struct Image {
@@ -103,6 +106,8 @@ struct Image {
     x: i32,
     y: i32,
 }
+#[derive(Deserialize)]
+struct Frame {}
 #[derive(Deserialize)]
 struct Clear {
     /// Every layer when missing.
@@ -159,11 +164,17 @@ fn next_message(inbox: &mut Vec<u8>) -> anyhow::Result<Option<(Message, Vec<u8>)
     Ok(Some((message, payload)))
 }
 
+/// Not a `.sock`: tools that search the runtime directory for `niri*.sock` would connect here
+/// and take the pointer away from the companion.
+fn beside(ipc: &Path) -> PathBuf {
+    ipc.with_extension("companion")
+}
+
 impl PointerCompanion {
     /// `ipc` is niri's own socket. The companion's socket sits next to it.
     pub fn new(event_loop: LoopHandle<'static, State>, ipc: Option<&Path>) -> Self {
         let socket = ipc.and_then(|ipc| {
-            let path = ipc.with_extension("companion.sock");
+            let path = beside(ipc);
             match listen(&event_loop, &path) {
                 Ok(()) => Some(path),
                 Err(err) => {
@@ -179,6 +190,7 @@ impl PointerCompanion {
             clients: 0,
             layers: BTreeMap::new(),
             told: Told::default(),
+            wants_frame: false,
         }
     }
 
@@ -207,6 +219,7 @@ impl PointerCompanion {
             outbox: Vec::new(),
         });
         self.told = Told::default();
+        self.wants_frame = false;
         self.tell(json!({"hello": {"protocol": PROTOCOL}}));
         Ok(())
     }
@@ -457,6 +470,7 @@ impl Niri {
                     return false;
                 }
             };
+            self.companion.wants_frame |= message.frame.is_some();
             self.redraw_companion();
             if let Some(image) = message.image {
                 self.companion.paint(id, image, &payload);
@@ -468,6 +482,23 @@ impl Niri {
             }
             self.redraw_companion();
         }
+    }
+
+    /// Tell a companion that asked for it that the output under the pointer has been drawn.
+    pub fn frame_companion(&mut self, output: &Output) {
+        if !self.companion.wants_frame
+            || !self.companion_visible()
+            || self.output_under_cursor().as_ref() != Some(output)
+        {
+            return;
+        }
+        self.companion.wants_frame = false;
+        let clock = &self.output_state[output].frame_clock;
+        // In this order the next refresh is never in the past.
+        let times = [get_monotonic_time(), clock.next_presentation_time()];
+        let [t, next] = times.map(|time| time.as_micros() as u64);
+        self.companion
+            .tell(json!({"frame": {"t": t, "next": next}}));
     }
 
     /// Redraw the outputs that show a picture, or every output while there is none.
