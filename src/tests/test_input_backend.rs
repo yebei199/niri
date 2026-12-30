@@ -4,6 +4,7 @@ use smithay::backend::input::{
 };
 use smithay::output::Output;
 
+use super::pointer_companion::TestPointerEvent;
 use crate::input::backend_ext::NiriInputDevice;
 
 pub struct TestInputBackend;
@@ -22,19 +23,19 @@ impl InputBackend for TestInputBackend {
     type Device = TestInputDevice;
 
     type KeyboardKeyEvent = TestKeyboardKeyEvent;
-    type PointerAxisEvent = UnusedEvent;
-    type PointerButtonEvent = UnusedEvent;
+    type PointerAxisEvent = TestPointerEvent;
+    type PointerButtonEvent = TestPointerEvent;
     type PointerMotionEvent = UnusedEvent;
     type PointerMotionAbsoluteEvent = UnusedEvent;
 
-    type GestureSwipeBeginEvent = UnusedEvent;
-    type GestureSwipeUpdateEvent = UnusedEvent;
-    type GestureSwipeEndEvent = UnusedEvent;
-    type GesturePinchBeginEvent = UnusedEvent;
-    type GesturePinchUpdateEvent = UnusedEvent;
-    type GesturePinchEndEvent = UnusedEvent;
-    type GestureHoldBeginEvent = UnusedEvent;
-    type GestureHoldEndEvent = UnusedEvent;
+    type GestureSwipeBeginEvent = TestPointerEvent;
+    type GestureSwipeUpdateEvent = TestPointerEvent;
+    type GestureSwipeEndEvent = TestPointerEvent;
+    type GesturePinchBeginEvent = TestPointerEvent;
+    type GesturePinchUpdateEvent = TestPointerEvent;
+    type GesturePinchEndEvent = TestPointerEvent;
+    type GestureHoldBeginEvent = TestPointerEvent;
+    type GestureHoldEndEvent = TestPointerEvent;
 
     type TouchDownEvent = UnusedEvent;
     type TouchUpEvent = UnusedEvent;

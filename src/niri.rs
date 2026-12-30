@@ -162,6 +162,7 @@ use crate::layout::{
     HitType, Layout, LayoutElement as _, LayoutElementRenderElement, MonitorRenderElement,
 };
 use crate::niri_render_elements;
+use crate::pointer_companion::PointerCompanion;
 use crate::protocols::ext_workspace::{self, ExtWorkspaceManagerState};
 use crate::protocols::foreign_toplevel::{self, ForeignToplevelManagerState};
 use crate::protocols::gamma_control::GammaControlManagerState;
@@ -410,8 +411,6 @@ pub struct Niri {
 
     pub cursor_manager: CursorManager,
     pub cursor_texture_cache: CursorTextureCache,
-    cursor_animation: Option<crate::animated_cursor::Animation>,
-    animation_timer: Option<(Instant, RegistrationToken)>,
     pub cursor_shape_manager_state: CursorShapeManagerState,
     pub dnd_icon: Option<DndIcon>,
     /// Outputs that the pointer (along with its DnD icon) overlaps.
@@ -490,6 +489,7 @@ pub struct Niri {
     pub gnome_shell: Option<crate::dbus::gnome_shell::Shell>,
 
     pub ipc_server: Option<IpcServer>,
+    pub companion: PointerCompanion,
     pub ipc_outputs_changed: bool,
 
     pub satellite: Option<Satellite>,
@@ -933,6 +933,9 @@ impl State {
         self.ipc_refresh_layout();
         self.ipc_refresh_keyboard_layout_index();
         self.ipc_refresh_touchpad();
+
+        // Should happen after anything that can move the pointer or change its looks.
+        self.niri.refresh_companion();
 
         // Needs to be called after updating the keyboard focus.
         #[cfg(feature = "dbus")]
@@ -2996,6 +2999,13 @@ impl Niri {
             }
         };
 
+        let companion = PointerCompanion::new(
+            event_loop.clone(),
+            ipc_server
+                .as_ref()
+                .and_then(|ipc| ipc.socket_path.as_deref()),
+        );
+
         #[cfg(feature = "xdp-gnome-screencast")]
         let screencasting = Screencasting::new(&event_loop);
 
@@ -3129,8 +3139,6 @@ impl Niri {
             configured_keymap: None,
             cursor_manager,
             cursor_texture_cache: Default::default(),
-            cursor_animation: None,
-            animation_timer: None,
             cursor_shape_manager_state,
             dnd_icon: None,
             outputs_overlapping_pointer: Vec::new(),
@@ -3187,6 +3195,7 @@ impl Niri {
             gnome_shell: None,
 
             ipc_server,
+            companion,
             ipc_outputs_changed: false,
 
             satellite: None,
@@ -4338,133 +4347,31 @@ impl Niri {
         }
     }
 
-    pub(crate) fn install_animation(&mut self, theme: Option<crate::animated_cursor::Theme>) {
-        if let Some((_, token)) = self.animation_timer.take() {
-            self.event_loop.remove(token);
-        }
-        self.cursor_animation =
-            theme.map(|t| crate::animated_cursor::Animation::new(t, self.cursor_animation.take()));
-    }
-
-    pub(crate) fn react_cursor(&mut self, input: crate::animated_cursor::Input) {
-        if self.cursor_animation.is_none() || self.is_locked() {
-            return;
-        }
-        if let Some(animation) = &mut self.cursor_animation {
-            animation.player.react(input, Instant::now());
-        }
-        if matches!(input, crate::animated_cursor::Input::Press) {
-            if let Some(output) = self.output_under_cursor() {
-                self.queue_redraw(&output);
-            }
-        }
-    }
-
-    fn animated_pointer_visible(&self, cursor: &RenderCursor) -> bool {
-        self.cursor_animation.is_some()
-            && !matches!(cursor, RenderCursor::Hidden)
-            && self.tablet_cursor_location.is_none()
-            && !self.is_locked()
-            && !self.screenshot_ui.is_open()
-    }
-
-    fn schedule_cursor(&mut self, output: &Output) {
-        let Some(animation) = &self.cursor_animation else {
-            return;
-        };
-        if !animation.player.animated()
-            || self.output_under_cursor().as_ref() != Some(output)
-            || !self.animated_pointer_visible(
-                &self
-                    .cursor_manager
-                    .get_render_cursor(output.current_scale().integer_scale()),
-            )
-        {
-            return;
-        }
-        let refresh = self.output_state[output].frame_clock.refresh_interval();
-        let next = animation.player.repaint_at(Instant::now(), refresh);
-        if self
-            .animation_timer
-            .as_ref()
-            .is_some_and(|(at, _)| *at <= next)
-        {
-            return;
-        }
-        if let Some((_, token)) = self.animation_timer.take() {
-            self.event_loop.remove(token);
-        }
-        match self
-            .event_loop
-            .insert_source(Timer::from_deadline(next), |_, _, state| {
-                state.niri.animation_timer = None;
-                if let Some(output) = state.niri.output_under_cursor() {
-                    state.niri.queue_redraw(&output);
-                }
-                TimeoutAction::Drop
-            }) {
-            Ok(token) => self.animation_timer = Some((next, token)),
-            Err(err) => warn!("cursor animation timer: {err:?}"),
-        }
-    }
-
-    fn render_animated_pointer<R: NiriRenderer>(
+    fn render_companion<R: NiriRenderer>(
         &self,
         renderer: &mut R,
         output: &Output,
-        animation: &crate::animated_cursor::Animation,
-        pointer_pos: Point<f64, Logical>,
         push: &mut dyn FnMut(PointerRenderElements<R>),
     ) {
-        if self.output_under_cursor().as_ref() != Some(output) {
-            return;
-        }
-        let output_scale = Scale::from(output.current_scale().fractional_scale());
-        if let Some(dot) = animation.dot.as_ref() {
-            let r = f64::from(crate::animated_cursor::DOT) / 2.;
-            let pos = pointer_pos - Point::<f64, Logical>::from((r, r));
+        let scale = Scale::from(output.current_scale().fractional_scale());
+        let screen = self.global_space.output_geometry(output).unwrap().to_f64();
+        let pointer = self.seat.get_pointer().unwrap().current_location();
+        for (buffer, area) in self.companion.pictures(pointer) {
+            if !area.overlaps(screen) {
+                continue;
+            }
             match MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
-                pos.to_physical_precise_round(output_scale),
-                dot,
+                (area.loc - screen.loc).to_physical_precise_round(scale),
+                buffer,
                 None,
                 None,
                 None,
                 Kind::Cursor,
             ) {
                 Ok(element) => push(element.into()),
-                Err(err) => warn!("cursor dot: {err:?}"),
+                Err(err) => warn!("error importing a companion picture: {err:?}"),
             }
-        }
-        let bounds = self.global_space.output_geometry(output).unwrap().size;
-        let sample = animation.player.sample(Instant::now());
-        let tile = animation.tile();
-        let size = match self.config.borrow().cursor.animation_size {
-            0 => tile,
-            n => i32::from(n),
-        };
-        let buffer = animation.texture(&sample);
-        let mut origin = pointer_pos;
-        origin.x -= sample.anchor[0] * f64::from(size);
-        origin.y -= sample.anchor[1] * f64::from(size);
-        if animation.dot.is_some() {
-            origin.x = origin.x.clamp(0., (bounds.w - size).max(0) as f64);
-            origin.y = origin.y.clamp(0., (bounds.h - size).max(0) as f64);
-        }
-        match MemoryRenderBufferRenderElement::from_buffer(
-            renderer,
-            origin.to_physical_precise_round(output_scale),
-            &buffer,
-            None,
-            // Without this, the size also becomes the area to sample, so nothing is scaled.
-            Some(Rectangle::from_size(
-                (f64::from(tile), f64::from(tile)).into(),
-            )),
-            Some((size, size).into()),
-            Kind::Cursor,
-        ) {
-            Ok(element) => push(element.into()),
-            Err(err) => warn!("animated cursor texture: {err:?}"),
         }
     }
 
@@ -4487,19 +4394,18 @@ impl Niri {
         // Get the render cursor to draw.
         let cursor_scale = output_scale.integer_scale();
         let render_cursor = self.cursor_manager.get_render_cursor(cursor_scale);
-        let animation = self
-            .cursor_animation
-            .as_ref()
-            .filter(|_| self.animated_pointer_visible(&render_cursor));
 
         let output_scale = Scale::from(output.current_scale().fractional_scale());
 
-        match (animation, render_cursor) {
-            (_, RenderCursor::Hidden) => (),
-            (Some(animation), _) => {
-                self.render_animated_pointer(renderer, output, animation, pointer_pos, push)
-            }
-            (None, RenderCursor::Surface { surface, hotspot }) => {
+        let companion = self.companion.draws() && self.companion_visible();
+        if companion {
+            self.render_companion(renderer, output, push);
+        }
+
+        match render_cursor {
+            _ if companion => (),
+            RenderCursor::Hidden => (),
+            RenderCursor::Surface { surface, hotspot } => {
                 let pointer_pos =
                     (pointer_pos - hotspot.to_f64()).to_physical_precise_round(output_scale);
 
@@ -4513,14 +4419,11 @@ impl Niri {
                     &mut |elem| push(elem.into()),
                 );
             }
-            (
-                None,
-                RenderCursor::Named {
-                    icon,
-                    scale,
-                    cursor,
-                },
-            ) => {
+            RenderCursor::Named {
+                icon,
+                scale,
+                cursor,
+            } => {
                 let (idx, frame) = cursor.frame(self.start_time.elapsed().as_millis() as u32);
                 let hotspot = XCursor::hotspot(frame).to_logical(scale);
                 let pointer_pos =
@@ -5527,7 +5430,6 @@ impl Niri {
 
         let mut res = RenderResult::Skipped;
         if monitors_active {
-            self.schedule_cursor(output);
             let state = self.output_state.get_mut(output).unwrap();
             state.unfinished_animations_remain = self.layout.are_animations_ongoing(Some(output));
             state.unfinished_animations_remain |=

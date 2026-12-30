@@ -18,8 +18,6 @@ pub struct SpawnShAtStartup {
 pub struct Cursor {
     pub xcursor_theme: String,
     pub xcursor_size: u8,
-    pub animation_theme: String,
-    pub animation_size: u8,
     pub hide_when_typing: bool,
     pub hide_after_inactive_ms: Option<u32>,
 }
@@ -29,8 +27,6 @@ impl Default for Cursor {
         Self {
             xcursor_theme: String::from("default"),
             xcursor_size: 24,
-            animation_theme: String::new(),
-            animation_size: 0,
             hide_when_typing: false,
             hide_after_inactive_ms: None,
         }
@@ -43,10 +39,6 @@ pub struct CursorPart {
     pub xcursor_theme: Option<String>,
     #[knuffel(child, unwrap(argument))]
     pub xcursor_size: Option<u8>,
-    #[knuffel(child, unwrap(argument))]
-    pub animation_theme: Option<String>,
-    #[knuffel(child, unwrap(argument))]
-    pub animation_size: Option<u8>,
     #[knuffel(child)]
     pub hide_when_typing: Option<Flag>,
     #[knuffel(child, unwrap(argument))]
@@ -55,13 +47,7 @@ pub struct CursorPart {
 
 impl MergeWith<CursorPart> for Cursor {
     fn merge_with(&mut self, part: &CursorPart) {
-        merge_clone!(
-            (self, part),
-            xcursor_theme,
-            xcursor_size,
-            animation_theme,
-            animation_size
-        );
+        merge_clone!((self, part), xcursor_theme, xcursor_size);
         merge!((self, part), hide_when_typing);
         merge_clone_opt!((self, part), hide_after_inactive_ms);
     }

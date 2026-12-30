@@ -52,11 +52,11 @@ enum CheckResult {
 }
 
 impl Watcher {
-    pub fn new<T: Send + 'static>(
+    pub fn new(
         path: ConfigPath,
         includes: Vec<PathBuf>,
-        mut process: impl FnMut(&ConfigPath) -> ConfigParseResult<T, ()> + Send + 'static,
-        changed: SyncSender<Result<T, ()>>,
+        mut process: impl FnMut(&ConfigPath) -> ConfigParseResult<Config, ()> + Send + 'static,
+        changed: SyncSender<Result<Config, ()>>,
     ) -> Self {
         let (load_config, load_config_rx) = mpsc::channel();
 
@@ -185,29 +185,14 @@ impl WatcherInner {
 }
 
 pub fn setup(state: &mut State, config_path: &ConfigPath, includes: Vec<PathBuf>) {
-    type Update = (Config, Option<crate::animated_cursor::Theme>);
-    let mut includes = includes;
-    let theme = crate::animated_cursor::load(&state.niri.config.borrow(), &mut includes)
-        .unwrap_or_else(|err| {
-            warn!("cursor theme: {err:#}");
-            None
-        });
-    state.niri.install_animation(theme);
-    state.niri.queue_redraw_all();
-
-    // File access and image decoding stay on the watcher thread during reload.
+    // Parsing the config actually takes > 20 ms on my beefy machine, so let's do it on the
+    // watcher thread.
     let process = |path: &ConfigPath| {
-        let parsed = path.load();
-        let mut includes = parsed.includes;
-        let config = parsed
-            .config
-            .map_err(|err| warn!("{err:?}"))
-            .and_then(|config| {
-                let theme = crate::animated_cursor::load(&config, &mut includes)
-                    .map_err(|err| warn!("cursor theme: {err:#}"))?;
-                Ok((config, theme))
-            });
-        ConfigParseResult { config, includes }
+        path.load().map_config_res(|res| {
+            res.map_err(|err| {
+                warn!("{err:?}");
+            })
+        })
     };
 
     let (tx, rx) = calloop::channel::sync_channel(1);
@@ -216,13 +201,9 @@ pub fn setup(state: &mut State, config_path: &ConfigPath, includes: Vec<PathBuf>
         .event_loop
         .insert_source(
             rx,
-            |event: calloop::channel::Event<Result<Update, ()>>, _, state| match event {
+            |event: calloop::channel::Event<Result<Config, ()>>, _, state| match event {
                 calloop::channel::Event::Msg(config) => {
                     let failed = config.is_err();
-                    let config = config.map(|(config, theme)| {
-                        state.niri.install_animation(theme);
-                        config
-                    });
                     state.reload_config(config);
                     state.ipc_config_loaded(failed);
                 }

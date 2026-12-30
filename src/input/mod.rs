@@ -211,6 +211,8 @@ impl State {
         let hide_exit_confirm_dialog =
             self.niri.exit_confirm_dialog.is_open() && should_hide_exit_confirm_dialog(&event);
 
+        self.niri.tell_companion(&event);
+
         let mut consumed_by_a11y = false;
         use InputEvent::*;
         match event {
@@ -3319,8 +3321,6 @@ impl State {
             }
         }
 
-        self.niri
-            .react_cursor(crate::animated_cursor::Input::Move(new_pos.x - pos.x));
         // Notify a11y.
         #[cfg(feature = "dbus")]
         self.a11y_notify_pointer_motion();
@@ -3376,9 +3376,6 @@ impl State {
 
         self.niri.pointer_contents.clone_from(&under);
 
-        self.niri.react_cursor(crate::animated_cursor::Input::Move(
-            pos.x - pointer.current_location().x,
-        ));
         pointer.motion(
             self,
             under.surface,
@@ -3485,7 +3482,6 @@ impl State {
         }
 
         if ButtonState::Pressed == button_state {
-            self.niri.react_cursor(crate::animated_cursor::Input::Press);
             self.niri.cancel_interrupted_release_binds();
 
             let mut is_mru_open = false;

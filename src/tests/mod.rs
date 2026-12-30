@@ -5,12 +5,12 @@ mod fixture;
 mod server;
 mod test_input_backend;
 
-mod animated_cursor;
 mod animations;
 mod binds;
 mod floating;
 mod fullscreen;
 mod layer_shell;
+mod pointer_companion;
 mod pointer_warping;
 mod remove_output;
 mod transactions;

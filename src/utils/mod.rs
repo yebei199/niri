@@ -154,9 +154,9 @@ pub fn version() -> String {
         option_env!("NIRI_BUILD_COMMIT").unwrap_or(git_version!(fallback = "unknown commit"));
 
     if PATCH == "0" {
-        format!("{MAJOR}.{MINOR:0>2} ({commit}-animated-cursor-v1)")
+        format!("{MAJOR}.{MINOR:0>2} ({commit}-pointer-companion)")
     } else {
-        format!("{MAJOR}.{MINOR:0>2}.{PATCH} ({commit}-animated-cursor-v1)")
+        format!("{MAJOR}.{MINOR:0>2}.{PATCH} ({commit}-pointer-companion)")
     }
 }
 

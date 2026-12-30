@@ -114,8 +114,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Sub::Validate { config } => {
                 tracy_client::Client::start();
 
-                let config = config_path(config).load().config?;
-                niri::animated_cursor::load(&config, &mut Vec::new())?;
+                config_path(config).load().config?;
                 info!("config is valid");
                 return Ok(());
             }
