@@ -36,6 +36,8 @@ const SIDE: i32 = 2048;
 const LAYERS: u8 = 8;
 /// A companion that leaves this much unread has hung and is disconnected.
 const BACKLOG: usize = 256 * 1024;
+/// How many chunks of 64 KiB to read before input and rendering get their turn.
+const ROUND: usize = 64;
 /// How long pictures outlive the companion that sent them, so that it can be restarted unnoticed.
 const GRACE: Duration = Duration::from_secs(2);
 
@@ -168,6 +170,23 @@ fn next_message(inbox: &mut Vec<u8>) -> anyhow::Result<Option<(Message, Vec<u8>)
 /// and take the pointer away from the companion.
 fn beside(ipc: &Path) -> PathBuf {
     ipc.with_extension("companion")
+}
+
+impl Client {
+    /// Read what has arrived, so that a picture does not take several rounds of the event loop.
+    /// Returns whether the connection is still open.
+    fn receive(&mut self) -> bool {
+        let mut chunk = [0; 64 * 1024];
+        for _ in 0..ROUND {
+            match self.stream.read(&mut chunk) {
+                Ok(n) if n > 0 => self.inbox.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return true,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => (),
+                _ => return false,
+            }
+        }
+        true
+    }
 }
 
 impl PointerCompanion {
@@ -447,18 +466,19 @@ impl Niri {
         let Some(client) = self.companion.client.as_mut().filter(|c| c.id == id) else {
             return false;
         };
-        let mut chunk = [0; 64 * 1024];
-        let read = client.stream.read(&mut chunk);
-        match read {
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return true,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => return true,
-            Ok(n) if n > 0 => client.inbox.extend_from_slice(&chunk[..n]),
-            _ => {
-                debug!("the pointer companion disconnected");
-                self.companion.drop_client(false);
-                return false;
-            }
+        let open = client.receive();
+        if !self.obey_companion(id) {
+            return false;
         }
+        if !open {
+            debug!("the pointer companion disconnected");
+            self.companion.drop_client(false);
+        }
+        open
+    }
+
+    /// Carry out every complete message. Returns whether the companion makes sense.
+    fn obey_companion(&mut self, id: u64) -> bool {
         loop {
             let client = self.companion.client.as_mut().unwrap();
             let (message, payload) = match next_message(&mut client.inbox) {
