@@ -377,6 +377,11 @@ impl InputMethodHandler for State {
     }
 
     fn popup_repositioned(&mut self, surface: PopupSurface) {
+        let area = surface.text_input_rectangle();
+        self.niri.companion.text_caret = surface
+            .get_parent()
+            .map(|parent| (parent.surface.clone(), area));
+
         let popup = PopupKind::InputMethod(surface);
         self.unconstrain_popup(&popup);
 
@@ -386,6 +391,9 @@ impl InputMethodHandler for State {
     }
 
     fn dismiss_popup(&mut self, surface: PopupSurface) {
+        // The next text field has its own caret, but the rectangle is still the one of the last.
+        self.niri.companion.text_caret = None;
+
         if let Some(parent) = surface.get_parent().map(|parent| parent.surface.clone()) {
             let popup = PopupKind::InputMethod(surface);
             if let Some(output) = self.output_for_popup(&popup) {

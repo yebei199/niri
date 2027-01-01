@@ -162,7 +162,7 @@ use crate::layout::{
     HitType, Layout, LayoutElement as _, LayoutElementRenderElement, MonitorRenderElement,
 };
 use crate::niri_render_elements;
-use crate::pointer_companion::PointerCompanion;
+use crate::pointer_companion::{PointerCompanion, Shown};
 use crate::protocols::ext_workspace::{self, ExtWorkspaceManagerState};
 use crate::protocols::foreign_toplevel::{self, ForeignToplevelManagerState};
 use crate::protocols::gamma_control::GammaControlManagerState;
@@ -4351,12 +4351,12 @@ impl Niri {
         &self,
         renderer: &mut R,
         output: &Output,
+        shown: Shown,
         push: &mut dyn FnMut(PointerRenderElements<R>),
     ) {
         let scale = Scale::from(output.current_scale().fractional_scale());
         let screen = self.global_space.output_geometry(output).unwrap().to_f64();
-        let pointer = self.seat.get_pointer().unwrap().current_location();
-        for (buffer, area) in self.companion.pictures(pointer) {
+        for (buffer, area) in self.companion_pictures(shown) {
             if !area.overlaps(screen) {
                 continue;
             }
@@ -4373,6 +4373,19 @@ impl Niri {
                 Err(err) => warn!("error importing a companion picture: {err:?}"),
             }
         }
+    }
+
+    /// Render the pointer unless it is hidden, and below it what the companion shows at the caret.
+    fn render_pointer_and_caret<R: NiriRenderer>(
+        &self,
+        renderer: &mut R,
+        output: &Output,
+        push: &mut dyn FnMut(PointerRenderElements<R>),
+    ) {
+        if self.pointer_visibility.is_visible() {
+            self.render_pointer(renderer, output, push);
+        }
+        self.render_companion(renderer, output, Shown::Caret, push);
     }
 
     pub fn render_pointer<R: NiriRenderer>(
@@ -4397,9 +4410,9 @@ impl Niri {
 
         let output_scale = Scale::from(output.current_scale().fractional_scale());
 
-        let companion = self.companion.draws() && self.companion_visible();
+        let companion = self.companion.draws(Shown::Pointer) && self.companion_visible();
         if companion {
-            self.render_companion(renderer, output, push);
+            self.render_companion(renderer, output, Shown::Pointer, push);
         }
 
         match render_cursor {
@@ -4974,8 +4987,8 @@ impl Niri {
         };
 
         // The pointer goes on the top.
-        if include_pointer && self.pointer_visibility.is_visible() {
-            self.render_pointer(ctx.renderer, output, &mut |elem| push(elem.into()));
+        if include_pointer {
+            self.render_pointer_and_caret(ctx.renderer, output, &mut |elem| push(elem.into()));
         }
 
         // Next, the screen transition texture.

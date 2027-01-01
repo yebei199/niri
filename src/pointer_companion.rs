@@ -22,10 +22,16 @@ use smithay::backend::input::{
     KeyboardKeyEvent as _, PointerAxisEvent as _, PointerButtonEvent as _,
 };
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
+use smithay::desktop::{
+    find_popup_root_surface, layer_map_for_output, PopupManager, WindowSurfaceType,
+};
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point, Rectangle, Transform};
+use smithay::wayland::input_method::InputMethodSeat as _;
 
+use crate::layout::LayoutElement as _;
 use crate::niri::{Niri, State};
 use crate::utils::get_monotonic_time;
 
@@ -47,6 +53,10 @@ pub struct PointerCompanion {
     client: Option<Client>,
     clients: u64,
     layers: BTreeMap<u8, Layer>,
+    /// The caret as the application reports it, relative to the surface that is being typed in.
+    pub text_caret: Option<(WlSurface, Rectangle<i32, Logical>)>,
+    /// The same caret on the screen, if it can be seen, as of the last refresh.
+    caret: Option<Caret>,
     told: Told,
     /// The companion waits for the next refresh.
     wants_frame: bool,
@@ -58,6 +68,14 @@ struct Told {
     output: Option<Value>,
     look: Option<Value>,
     position: Option<Point<f64, Logical>>,
+    /// A companion that has heard nothing assumes that there is no caret.
+    caret: Option<Value>,
+}
+
+struct Caret {
+    output: Output,
+    /// In the global coordinate space.
+    area: Rectangle<f64, Logical>,
 }
 
 struct Client {
@@ -73,6 +91,7 @@ struct Layer {
     buffer: MemoryRenderBuffer,
     size: (i32, i32),
     anchor: Anchor,
+    shown: Shown,
     /// Relative to the hotspot or to the global coordinate space.
     area: Rectangle<i32, Logical>,
 }
@@ -83,6 +102,16 @@ enum Anchor {
     #[default]
     Pointer,
     Screen,
+}
+
+/// What a picture waits for to be visible.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Shown {
+    /// The picture replaces the ordinary pointer.
+    #[default]
+    Pointer,
+    Caret,
 }
 
 /// One line from the companion, followed by `bytes` bytes. Unknown fields are skipped, so a newer
@@ -105,6 +134,8 @@ struct Image {
     scale: i32,
     #[serde(default)]
     anchor: Anchor,
+    #[serde(default)]
+    shown: Shown,
     x: i32,
     y: i32,
 }
@@ -208,6 +239,8 @@ impl PointerCompanion {
             client: None,
             clients: 0,
             layers: BTreeMap::new(),
+            text_caret: None,
+            caret: None,
             told: Told::default(),
             wants_frame: false,
         }
@@ -274,8 +307,8 @@ impl PointerCompanion {
         self.client.is_some()
     }
 
-    pub fn draws(&self) -> bool {
-        !self.layers.is_empty()
+    pub fn draws(&self, shown: Shown) -> bool {
+        self.layers.values().any(|layer| layer.shown == shown)
     }
 
     fn tell(&mut self, message: Value) {
@@ -305,20 +338,6 @@ impl PointerCompanion {
         self.tell(json!({ kind: body }));
     }
 
-    /// Pictures from top to bottom with their global positions.
-    pub fn pictures(
-        &self,
-        pointer: Point<f64, Logical>,
-    ) -> impl Iterator<Item = (&MemoryRenderBuffer, Rectangle<f64, Logical>)> {
-        self.layers.values().rev().map(move |layer| {
-            let mut area = layer.area.to_f64();
-            if layer.anchor == Anchor::Pointer {
-                area.loc += pointer;
-            }
-            (&layer.buffer, area)
-        })
-    }
-
     fn paint(&mut self, owner: u64, image: Image, pixels: &[u8]) {
         // The first picture of a new companion replaces everything its predecessor left.
         self.layers.retain(|_, layer| layer.owner == owner);
@@ -333,6 +352,7 @@ impl PointerCompanion {
             .filter(|layer| layer.size == size && layer.area.size == area.size)
         {
             layer.anchor = image.anchor;
+            layer.shown = image.shown;
             layer.area = area;
             layer
                 .buffer
@@ -359,6 +379,7 @@ impl PointerCompanion {
                 buffer,
                 size,
                 anchor: image.anchor,
+                shown: image.shown,
                 area,
             },
         );
@@ -491,6 +512,7 @@ impl Niri {
                 }
             };
             self.companion.wants_frame |= message.frame.is_some();
+            let replaced = self.companion.draws(Shown::Pointer);
             self.redraw_companion();
             if let Some(image) = message.image {
                 self.companion.paint(id, image, &payload);
@@ -501,15 +523,52 @@ impl Niri {
                     .retain(|n, _| clear.layer.is_some_and(|layer| layer != *n));
             }
             self.redraw_companion();
+            if self.companion.draws(Shown::Pointer) != replaced {
+                // The ordinary pointer leaves or returns.
+                self.queue_redraw_all();
+            }
         }
     }
 
-    /// Tell a companion that asked for it that the output under the pointer has been drawn.
+    /// The pictures of this kind that are visible now, from top to bottom, and where they are.
+    pub fn companion_pictures(
+        &self,
+        shown: Shown,
+    ) -> impl Iterator<Item = (&MemoryRenderBuffer, Rectangle<f64, Logical>)> {
+        let visible = match shown {
+            Shown::Pointer => self.companion_visible(),
+            Shown::Caret => self.companion.caret.is_some(),
+        };
+        let pointer = self.seat.get_pointer().unwrap().current_location();
+        let layers = self.companion.layers.values().rev();
+        layers
+            .filter(move |layer| visible && layer.shown == shown)
+            .map(move |layer| {
+                let mut area = layer.area.to_f64();
+                if layer.anchor == Anchor::Pointer {
+                    area.loc += pointer;
+                }
+                (&layer.buffer, area)
+            })
+    }
+
+    /// The output whose refresh the companion draws for: the one with the pointer, or the one with
+    /// the caret when only pictures of that kind are visible.
+    fn companion_output(&self) -> Option<Output> {
+        let caret = self.companion.caret.as_ref();
+        let caret = caret.filter(|_| self.companion.draws(Shown::Caret));
+        match caret {
+            Some(caret) if !(self.companion_visible() && self.companion.draws(Shown::Pointer)) => {
+                Some(caret.output.clone())
+            }
+            _ if self.companion_visible() => self.output_under_cursor(),
+            _ => None,
+        }
+    }
+
+    /// Tell a companion that asked for it that the output it draws for has been drawn.
     pub fn frame_companion(&mut self, output: &Output) {
-        if !self.companion.wants_frame
-            || !self.companion_visible()
-            || self.output_under_cursor().as_ref() != Some(output)
-        {
+        if !self.companion.wants_frame || self.companion_output().as_ref() != Some(output) {
             return;
         }
         self.companion.wants_frame = false;
@@ -523,15 +582,15 @@ impl Niri {
 
     /// Redraw the outputs that show a picture, or every output while there is none.
     fn redraw_companion(&mut self) {
-        if !self.companion.draws() {
+        if self.companion.layers.is_empty() {
             self.queue_redraw_all();
             return;
         }
-        if !self.companion_visible() {
-            return;
-        }
-        let pointer = self.seat.get_pointer().unwrap().current_location();
-        let areas: Vec<_> = self.companion.pictures(pointer).map(|p| p.1).collect();
+        let areas: Vec<_> = [Shown::Pointer, Shown::Caret]
+            .into_iter()
+            .flat_map(|shown| self.companion_pictures(shown))
+            .map(|picture| picture.1)
+            .collect();
         let outputs: Vec<Output> = self
             .global_space
             .outputs()
@@ -558,8 +617,84 @@ impl Niri {
             && !self.screenshot_ui.is_open()
     }
 
-    /// Report the pointer's position, output and looks if they changed since the last call.
+    /// Find the text caret on the screen, unless it is out of sight.
+    fn visible_caret(&self) -> Option<Caret> {
+        let (surface, area) = self.companion.text_caret.as_ref()?;
+        if self.is_locked()
+            || self.screenshot_ui.is_open()
+            || self.layout.is_overview_open()
+            || self.layout.overview_zoom() != 1.
+        {
+            return None;
+        }
+
+        let popup = self.popups.find_popup(surface);
+        let root = match &popup {
+            Some(popup) => find_popup_root_surface(popup).ok()?,
+            None => surface.clone(),
+        };
+        let (output, mut loc) = if let Some((mapped, _)) = self.layout.find_window_and_output(&root)
+        {
+            let (output, mut loc) = self.layout.window_render_loc(&mapped.window)?;
+            if popup.is_none() {
+                // Shadows of the window's own are outside its geometry.
+                loc += mapped.buf_loc().to_f64();
+            }
+            (output, loc)
+        } else {
+            self.layout.outputs().find_map(|output| {
+                let map = layer_map_for_output(output);
+                let layer = map.layer_for_surface(&root, WindowSurfaceType::TOPLEVEL)?;
+                let bob = self.mapped_layer_surfaces.get(layer)?.bob_offset();
+                Some((output, map.layer_geometry(layer)?.loc.to_f64() + bob))
+            })?
+        };
+        if let Some(popup) = popup {
+            let (_, offset) =
+                PopupManager::popups_for_surface(&root).find(|(other, _)| *other == popup)?;
+            loc += (offset - popup.geometry().loc).to_f64();
+        }
+
+        let screen = self.global_space.output_geometry(output)?.to_f64();
+        let mut area = area.to_f64();
+        area.loc += screen.loc + loc;
+        area.overlaps(screen).then(|| Caret {
+            output: output.clone(),
+            area,
+        })
+    }
+
+    /// Follow the text caret and report it if it changed since the last call.
+    fn refresh_companion_caret(&mut self) {
+        if !self.seat.input_method().has_instance() {
+            // An input method that crashed did not dismiss its popup.
+            self.companion.text_caret = None;
+        }
+        let used = self.companion.is_attached() || self.companion.draws(Shown::Caret);
+        let caret = used.then(|| self.visible_caret()).flatten();
+        let appeared = caret.is_some() != self.companion.caret.is_some();
+        self.companion.caret = caret;
+        if appeared && self.companion.draws(Shown::Caret) {
+            self.queue_redraw_all();
+        }
+
+        let caret = self.companion.caret.as_ref().map(|caret| {
+            json!({
+                "x": caret.area.loc.x, "y": caret.area.loc.y,
+                "width": caret.area.size.w, "height": caret.area.size.h,
+                "scale": caret.output.current_scale().fractional_scale(),
+            })
+        });
+        if self.companion.told.caret != caret {
+            self.companion.tell(json!({"caret": caret}));
+            self.companion.told.caret = caret;
+        }
+    }
+
+    /// Report the pointer's position, output and looks and the text caret if they changed since
+    /// the last call.
     pub fn refresh_companion(&mut self) {
+        self.refresh_companion_caret();
         if !self.companion.is_attached() {
             return;
         }

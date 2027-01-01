@@ -11,12 +11,34 @@ use smithay::backend::input::{
     PointerButtonEvent,
 };
 use smithay::backend::renderer::element::Element as _;
+use smithay::desktop::{PopupKind, PopupManager};
 use smithay::input::pointer::{CursorIcon, CursorImageStatus, MotionEvent};
-use smithay::output::Output;
+use smithay::output::{Output, Scale as OutputScale};
+use smithay::reexports::wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::ZwpTextInputManagerV3, zwp_text_input_v3::ZwpTextInputV3,
+};
+use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_popup::XdgPopup;
+use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
+use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_positioner::{
+    Anchor, Gravity, XdgPositioner,
+};
+use smithay::reexports::wayland_protocols_misc::zwp_input_method_v2::client::{
+    zwp_input_method_manager_v2::ZwpInputMethodManagerV2, zwp_input_method_v2::ZwpInputMethodV2,
+    zwp_input_popup_surface_v2::ZwpInputPopupSurfaceV2,
+};
+use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
+use smithay::reexports::wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::KeyboardInteractivity;
 use smithay::utils::{Physical, Rectangle, Scale, SERIAL_COUNTER};
+use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{delegate_noop, Connection, Dispatch, Proxy, QueueHandle};
 
+use super::animations::set_time;
+use super::client::{Client, ClientId, LayerConfigureProps, State as ClientState};
 use super::test_input_backend::{TestInputBackend, TestInputDevice, TestKeyboardKeyEvent};
 use super::Fixture;
+use crate::niri::PointerVisibility;
+use crate::render_helpers::{RenderCtx, RenderTarget};
 
 struct Companion(BufReader<UnixStream>);
 
@@ -544,4 +566,463 @@ fn buttons_scrolling_and_gestures_reach_the_companion() {
         assert!(body.as_object_mut().unwrap().remove("t").is_some());
         assert_eq!(body, expected);
     }
+}
+
+/// For objects that only the tests in this file know.
+struct Late;
+impl Dispatch<WlRegistry, Late> for ClientState {
+    fn event(
+        _state: &mut Self,
+        _registry: &WlRegistry,
+        _event: wl_registry::Event,
+        _data: &Late,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl Dispatch<XdgSurface, Late> for ClientState {
+    fn event(
+        _state: &mut Self,
+        xdg_surface: &XdgSurface,
+        event: xdg_surface::Event,
+        _data: &Late,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = event {
+            xdg_surface.ack_configure(serial);
+        }
+    }
+}
+delegate_noop!(ClientState: ignore ZwpTextInputManagerV3);
+delegate_noop!(ClientState: ignore ZwpTextInputV3);
+delegate_noop!(ClientState: ignore ZwpInputMethodManagerV2);
+delegate_noop!(ClientState: ignore ZwpInputMethodV2);
+delegate_noop!(ClientState: ignore ZwpInputPopupSurfaceV2);
+delegate_noop!(ClientState: ignore XdgPositioner);
+delegate_noop!(ClientState: ignore XdgPopup);
+
+fn bind<I: Proxy + 'static>(client: &Client) -> I
+where
+    ClientState: Dispatch<I, ()>,
+{
+    let registry = client.display.get_registry(&client.qh, Late);
+    let mut globals = client.state.globals.iter();
+    let global = globals.find(|g| g.interface == I::interface().name);
+    registry.bind(global.unwrap().name, 1, &client.qh, ())
+}
+
+/// A client that is the application and the input method at once.
+struct Typist {
+    id: ClientId,
+    text_input: ZwpTextInputV3,
+    input_method: ZwpInputMethodV2,
+}
+
+impl Typist {
+    fn new(f: &mut Fixture) -> Self {
+        let id = f.add_client();
+        let client = f.client(id);
+        let seat = client.state.seats.keys().next().unwrap().clone();
+        let text_inputs: ZwpTextInputManagerV3 = bind(client);
+        let input_methods: ZwpInputMethodManagerV2 = bind(client);
+        let input_method = input_methods.get_input_method(&seat, &client.qh, ());
+        let text_input = text_inputs.get_text_input(&seat, &client.qh, ());
+        f.roundtrip(id);
+        Self {
+            id,
+            text_input,
+            input_method,
+        }
+    }
+
+    /// Show a candidate window, from which on niri hears about the caret.
+    fn suggest(&self, f: &mut Fixture) {
+        let client = f.client(self.id);
+        let surface = client.state.create_surface();
+        self.input_method
+            .get_input_popup_surface(&surface, &client.qh, ());
+        f.roundtrip(self.id);
+    }
+
+    /// A window with a shadow of 20 pixels on the left and 10 at the top.
+    fn open_window(&self, f: &mut Fixture, (w, h): (u16, u16)) -> WlSurface {
+        let window = f.client(self.id).create_window();
+        let surface = window.surface.clone();
+        window.commit();
+        f.roundtrip(self.id);
+        let window = f.client(self.id).window(&surface);
+        window.attach_new_buffer();
+        window.set_size(w + 40, h + 40);
+        let size = (i32::from(w), i32::from(h));
+        window
+            .xdg_surface
+            .set_window_geometry(20, 10, size.0, size.1);
+        window.ack_last_and_commit();
+        f.double_roundtrip(self.id);
+        f.niri_complete_animations();
+        surface
+    }
+
+    fn enable(&self, f: &mut Fixture) {
+        self.text_input.enable();
+        self.text_input.commit();
+        f.double_roundtrip(self.id);
+    }
+
+    fn caret_at(&self, f: &mut Fixture, x: i32, y: i32) {
+        self.text_input.set_cursor_rectangle(x, y, 1, 16);
+        self.text_input.commit();
+        f.double_roundtrip(self.id);
+    }
+}
+
+fn carets(c: &mut Companion) -> Vec<Value> {
+    let heard = c.heard().into_iter();
+    heard.filter_map(|m| m.get("caret").cloned()).collect()
+}
+
+fn caret(x: f64, y: f64, scale: f64) -> Value {
+    json!({"x": x, "y": y, "width": 1., "height": 16., "scale": scale})
+}
+
+/// Two windows next to each other on the first output, 16 pixels from its edges and each other.
+/// The second has the focus and a caret.
+fn typing() -> (Fixture, Output, Output, Companion, Typist) {
+    let (mut f, first, second) = fixture();
+    f.niri_focus_output(1);
+    let t = Typist::new(&mut f);
+    t.open_window(&mut f, (500, 600));
+    t.open_window(&mut f, (500, 600));
+    let mut c = Companion::attach(&mut f);
+    c.heard();
+    t.enable(&mut f);
+    t.suggest(&mut f);
+    t.caret_at(&mut f, 120, 60);
+    (f, first, second, c, t)
+}
+
+#[test]
+fn the_caret_is_reported_where_it_is_on_the_screen() {
+    let (mut f, _, _, mut c, t) = typing();
+    // 16 + 500 + 16 + 120 - 20 and 16 + 60 - 10.
+    assert_eq!(carets(&mut c), [caret(632., 66., 1.)]);
+    t.caret_at(&mut f, 120, 60);
+    assert_eq!(carets(&mut c), [] as [Value; 0]);
+    t.caret_at(&mut f, 130, 60);
+    assert_eq!(carets(&mut c), [caret(642., 66., 1.)]);
+
+    // A newcomer is told at once.
+    let mut c = Companion::attach(&mut f);
+    assert_eq!(carets(&mut c), [caret(642., 66., 1.)]);
+
+    // The other window does not inherit the rectangle.
+    f.niri().layout.focus_left();
+    f.double_roundtrip(t.id);
+    assert_eq!(carets(&mut c), [Value::Null]);
+    t.enable(&mut f);
+    assert_eq!(carets(&mut c), [] as [Value; 0]);
+    t.caret_at(&mut f, 120, 60);
+    assert_eq!(carets(&mut c), [caret(116., 66., 1.)]);
+
+    t.text_input.disable();
+    t.text_input.commit();
+    f.double_roundtrip(t.id);
+    assert_eq!(carets(&mut c), [Value::Null]);
+}
+
+#[test]
+fn an_input_method_that_dies_takes_the_caret_along() {
+    let (mut f, _, _, mut c, t) = typing();
+    assert_eq!(carets(&mut c).len(), 1);
+    t.input_method.destroy();
+    f.double_roundtrip(t.id);
+    assert_eq!(carets(&mut c), [Value::Null]);
+}
+
+#[test]
+fn a_closed_window_takes_the_caret_along() {
+    let (mut f, _, _, mut c, t) = typing();
+    assert_eq!(carets(&mut c).len(), 1);
+    let window = f.client(t.id).state.windows.last().unwrap();
+    window.attach_null();
+    window.commit();
+    f.double_roundtrip(t.id);
+    assert_eq!(carets(&mut c), [Value::Null]);
+}
+
+#[test]
+fn the_caret_follows_its_window_until_it_is_out_of_sight() {
+    let (mut f, first, _, mut c, t) = typing();
+    carets(&mut c);
+    // Without a change of focus, so the text field stays active.
+    let now = Duration::ZERO;
+    let layout = &mut f.niri().layout;
+    layout.view_offset_gesture_begin(&first, None, true);
+    layout.view_offset_gesture_update(-100., now, true);
+    f.double_roundtrip(t.id);
+    let moved = carets(&mut c).pop().unwrap();
+    assert!(moved["x"].as_f64().unwrap() > 632., "{moved}");
+    assert_eq!(moved["y"], 66.);
+    for _ in 0..20 {
+        let layout = &mut f.niri().layout;
+        layout.view_offset_gesture_update(-100., now, true);
+    }
+    f.double_roundtrip(t.id);
+    assert_eq!(carets(&mut c), [Value::Null]);
+}
+
+#[test]
+fn the_overview_has_no_caret() {
+    let (mut f, _, _, mut c, t) = typing();
+    let (surface, area) = f.niri().companion.text_caret.clone().unwrap();
+    carets(&mut c);
+    f.niri().layout.toggle_overview();
+    f.double_roundtrip(t.id);
+    assert_eq!(carets(&mut c), [Value::Null]);
+
+    // Even if a text field was active.
+    f.niri().companion.text_caret = Some((surface, area));
+    f.state.server.dispatch();
+    f.niri_complete_animations();
+    f.state.server.dispatch();
+    assert_eq!(carets(&mut c), [] as [Value; 0]);
+}
+
+#[test]
+fn the_caret_follows_a_workspace_switch() {
+    let (mut f, _, _, mut c, _t) = typing();
+    let text_caret = f.niri().companion.text_caret.clone();
+    carets(&mut c);
+    set_time(f.niri(), Duration::ZERO);
+    f.niri().layout.switch_workspace_down(true);
+    f.state.server.dispatch();
+    assert_eq!(carets(&mut c), [Value::Null]);
+    // niri drops the caret along with the focus. Pretend that it did not.
+    f.niri().companion.text_caret = text_caret;
+    let mut y = 66.;
+    for ms in [5, 10, 15] {
+        set_time(f.niri(), Duration::from_millis(ms));
+        f.state.server.dispatch();
+        let places = carets(&mut c);
+        assert_eq!(places.len(), 1);
+        let before = std::mem::replace(&mut y, places[0]["y"].as_f64().unwrap());
+        assert!(y < before, "{places:?}");
+    }
+    set_time(f.niri(), Duration::from_secs(5));
+    f.state.server.dispatch();
+    assert_eq!(carets(&mut c), [Value::Null]);
+}
+
+#[test]
+fn the_caret_is_found_on_other_outputs_and_scales() {
+    let (mut f, _, second) = fixture();
+    second.change_current_state(None, None, Some(OutputScale::Fractional(1.5)), None);
+    f.niri().output_resized(&second);
+    f.niri_focus_output(2);
+    let t = Typist::new(&mut f);
+    t.open_window(&mut f, (300, 400));
+    let mut c = Companion::attach(&mut f);
+    t.enable(&mut f);
+    t.suggest(&mut f);
+    t.caret_at(&mut f, 120, 60);
+    assert_eq!(carets(&mut c), [caret(1280. + 116., 66., 1.5)]);
+}
+
+#[test]
+fn the_caret_is_found_in_a_popup() {
+    let (mut f, _, _, mut c, t) = typing();
+    carets(&mut c);
+    let client = f.client(t.id);
+    let qh = client.qh.clone();
+    let wm_base = client.state.xdg_wm_base.clone().unwrap();
+    let positioner = wm_base.create_positioner(&qh, ());
+    positioner.set_size(200, 100);
+    positioner.set_anchor_rect(50, 70, 1, 1);
+    positioner.set_anchor(Anchor::TopLeft);
+    positioner.set_gravity(Gravity::BottomRight);
+    let surface = client.state.create_surface();
+    let buffers = client.state.spbm.clone().unwrap();
+    let viewporter = client.state.viewporter.clone().unwrap();
+    let viewport = viewporter.get_viewport(&surface, &qh, ());
+    let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, Late);
+    let parent = client.state.windows.last().unwrap();
+    xdg_surface.get_popup(Some(&parent.xdg_surface), &positioner, &qh, ());
+    surface.commit();
+    f.double_roundtrip(t.id);
+    // A shadow of 5 pixels around the popup.
+    let buffer = buffers.create_u32_rgba_buffer(0, 0, 0, 0, &qh, ());
+    surface.attach(Some(&buffer), 0, 0);
+    viewport.set_destination(210, 110);
+    xdg_surface.set_window_geometry(5, 5, 200, 100);
+    surface.commit();
+    f.double_roundtrip(t.id);
+
+    let companion = &mut f.niri().companion;
+    let (window, area) = companion.text_caret.clone().unwrap();
+    let (popup, _) = PopupManager::popups_for_surface(&window)
+        .find(|(popup, _)| matches!(popup, PopupKind::Xdg(_)))
+        .unwrap();
+    companion.text_caret = Some((popup.wl_surface().clone(), area));
+    f.state.server.dispatch();
+    // 532 + 50 + 120 - 5 and 16 + 70 + 60 - 5.
+    assert_eq!(carets(&mut c), [caret(697., 141., 1.)]);
+}
+
+#[test]
+fn the_caret_is_found_in_a_launcher() {
+    let (mut f, _, _) = fixture();
+    f.niri_focus_output(1);
+    let t = Typist::new(&mut f);
+    let layer = f.client(t.id).create_layer(None, Layer::Overlay, "");
+    let surface = layer.surface.clone();
+    layer.set_configure_props(LayerConfigureProps {
+        size: Some((400, 200)),
+        kb_interactivity: Some(KeyboardInteractivity::Exclusive),
+        ..Default::default()
+    });
+    layer.commit();
+    f.roundtrip(t.id);
+    let layer = f.client(t.id).layer(&surface);
+    layer.attach_new_buffer();
+    layer.set_size(400, 200);
+    layer.ack_last_and_commit();
+    f.double_roundtrip(t.id);
+
+    let mut c = Companion::attach(&mut f);
+    t.enable(&mut f);
+    t.suggest(&mut f);
+    t.caret_at(&mut f, 120, 60);
+    // Centered: (1280 - 400) / 2 + 120 and (720 - 200) / 2 + 60.
+    assert_eq!(carets(&mut c), [caret(560., 320., 1.)]);
+}
+
+/// Every element of an output that is as wide as the test pictures.
+fn on_output(f: &mut Fixture, output: &Output) -> Vec<Rectangle<i32, Physical>> {
+    let state = f.niri_state();
+    state.niri.update_render_elements(Some(output));
+    let scale = Scale::from(1.);
+    state
+        .backend
+        .with_primary_renderer(|renderer| {
+            let ctx = RenderCtx {
+                renderer,
+                target: RenderTarget::Output,
+                xray: None,
+            };
+            let elements = state.niri.render_to_vec(ctx, output, true);
+            let areas = elements.iter().map(|element| element.geometry(scale));
+            areas.filter(|a| [77, 78].contains(&a.size.w)).collect()
+        })
+        .unwrap()
+}
+
+#[test]
+fn caret_pictures_need_a_caret_and_not_the_pointer() {
+    let (mut f, first, _, mut c, t) = typing();
+    let ordinary = drawn(&mut f, &first);
+    let at_caret = json!({
+        "layer": 1, "width": 77, "height": 9, "x": 632, "y": 50, "anchor": "screen", "shown": "caret",
+    });
+    c.show(&mut f, at_caret);
+    // The ordinary pointer stays.
+    assert_eq!(drawn(&mut f, &first), ordinary);
+    assert_eq!(on_output(&mut f, &first), [area(632, 50, 77, 9)]);
+
+    // The pointer is always on top.
+    let at_pointer = json!({"width": 78, "height": 9, "x": 0, "y": 0, "shown": "pointer"});
+    c.show(&mut f, at_pointer);
+    let both = [area(100, 200, 78, 9), area(632, 50, 77, 9)];
+    assert_eq!(on_output(&mut f, &first), both);
+    for hidden in [PointerVisibility::Hidden, PointerVisibility::Disabled] {
+        f.niri().pointer_visibility = hidden;
+        assert_eq!(on_output(&mut f, &first), both[1..]);
+    }
+    f.niri().pointer_visibility = PointerVisibility::Visible;
+    f.niri()
+        .cursor_manager
+        .set_cursor_image(CursorImageStatus::Hidden);
+    assert_eq!(on_output(&mut f, &first), both[1..]);
+
+    t.text_input.disable();
+    t.text_input.commit();
+    f.double_roundtrip(t.id);
+    assert_eq!(on_output(&mut f, &first), []);
+}
+
+#[test]
+fn a_caret_picture_keeps_time_with_its_own_output() {
+    let (mut f, first, second, mut c, t) = typing();
+    let drawn = |f: &mut Fixture| {
+        [&first, &second].map(|output| f.niri().output_state[output].frame_callback_sequence)
+    };
+    let answers = |c: &mut Companion| {
+        let heard = c.heard();
+        heard.iter().filter(|m| m.get("frame").is_some()).count()
+    };
+    let ask = b"{\"frame\": {}}\n";
+    let picture = |shown: &str, layer: u8| {
+        json!({
+            "layer": layer, "width": 77, "height": 9, "x": 632, "y": 50, "anchor": "screen", "shown": shown,
+        })
+    };
+    // The pointer is on the other output.
+    point(&mut f, 1400., 200.);
+    c.show(&mut f, picture("caret", 1));
+    for visibility in [PointerVisibility::Visible, PointerVisibility::Hidden] {
+        f.niri().pointer_visibility = visibility;
+        let before = drawn(&mut f);
+        c.send(&mut f, ask);
+        assert_eq!(answers(&mut c), 1);
+        for _ in 0..5 {
+            f.state.server.dispatch();
+        }
+        assert_eq!(answers(&mut c), 0);
+        // One output was redrawn, once.
+        assert_eq!(drawn(&mut f), [before[0] + 1, before[1]]);
+    }
+
+    // Once pictures replace the visible pointer, its output counts.
+    f.niri().pointer_visibility = PointerVisibility::Visible;
+    c.show(&mut f, picture("pointer", 0));
+    c.send(&mut f, ask);
+    assert_eq!(answers(&mut c), 0);
+    f.niri().queue_redraw(&second);
+    f.state.server.dispatch();
+    assert_eq!(answers(&mut c), 1);
+
+    // Without a caret the request waits for the pointer.
+    f.niri().pointer_visibility = PointerVisibility::Hidden;
+    t.text_input.disable();
+    t.text_input.commit();
+    f.double_roundtrip(t.id);
+    c.send(&mut f, ask);
+    f.niri().queue_redraw_all();
+    f.state.server.dispatch();
+    assert_eq!(answers(&mut c), 0);
+    f.niri().pointer_visibility = PointerVisibility::Visible;
+    f.niri().queue_redraw_all();
+    f.state.server.dispatch();
+    assert_eq!(answers(&mut c), 1);
+}
+
+#[test]
+fn a_caret_picture_comes_and_goes_with_a_redraw() {
+    let (mut f, first, _, mut c, t) = typing();
+    let drawn = |f: &mut Fixture| f.niri().output_state[&first].frame_callback_sequence;
+    let picture = json!({
+        "width": 77, "height": 9, "x": 632, "y": 50, "anchor": "screen", "shown": "caret",
+    });
+    c.show(&mut f, picture);
+    let before = drawn(&mut f);
+    // Nothing else changes on the screen.
+    t.text_input.disable();
+    t.text_input.commit();
+    f.double_roundtrip(t.id);
+    assert_eq!(drawn(&mut f), before + 1);
+    t.enable(&mut f);
+    assert_eq!(drawn(&mut f), before + 1);
+    t.caret_at(&mut f, 120, 60);
+    assert_eq!(drawn(&mut f), before + 2);
 }

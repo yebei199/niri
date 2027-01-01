@@ -2501,6 +2501,28 @@ impl<W: LayoutElement> Layout<W> {
         }
     }
 
+    /// Returns the output that shows the window and where the window's geometry is within it.
+    ///
+    /// Takes ongoing animations into account, but not the overview zoom.
+    pub fn window_render_loc(&self, window: &W::Id) -> Option<(&Output, Point<f64, Logical>)> {
+        let loc = |tile: &Tile<W>| tile.window_loc() + tile.bob_offset();
+
+        if let Some(InteractiveMoveState::Moving(move_)) = &self.interactive_move {
+            if move_.tile.window().id() == window {
+                let tile_pos = move_.tile_render_location(1.);
+                return Some((&move_.output, tile_pos + loc(&move_.tile)));
+            }
+        }
+
+        self.monitors().find_map(|mon| {
+            mon.workspaces_with_render_geo().find_map(|(ws, geo)| {
+                ws.tiles_with_render_positions()
+                    .find(|(tile, _, visible)| *visible && tile.window().id() == window)
+                    .map(|(tile, tile_pos, _)| (&mon.output, geo.loc + tile_pos + loc(tile)))
+            })
+        })
+    }
+
     /// Returns the window under the cursor and the hit type.
     pub fn window_under(
         &self,
