@@ -13,7 +13,7 @@ use anyhow::{ensure, Context as _};
 use calloop::generic::Generic;
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::input::{
@@ -105,13 +105,21 @@ enum Anchor {
 }
 
 /// What a picture waits for to be visible.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Shown {
     /// The picture replaces the ordinary pointer.
     #[default]
     Pointer,
     Caret,
+    /// The companion alone decides, by sending the picture and clearing it.
+    Always,
+}
+
+impl Shown {
+    const ALL: [Self; 3] = [Self::Pointer, Self::Caret, Self::Always];
+    /// The pictures that leave the pointer alone and are drawn below it.
+    pub const BELOW_POINTER: [Self; 2] = [Self::Caret, Self::Always];
 }
 
 /// One line from the companion, followed by `bytes` bytes. Unknown fields are skipped, so a newer
@@ -272,7 +280,7 @@ impl PointerCompanion {
         });
         self.told = Told::default();
         self.wants_frame = false;
-        self.tell(json!({"hello": {"protocol": PROTOCOL}}));
+        self.tell(json!({"hello": {"protocol": PROTOCOL, "shown": Shown::ALL}}));
         Ok(())
     }
 
@@ -530,19 +538,28 @@ impl Niri {
         }
     }
 
-    /// The pictures of this kind that are visible now, from top to bottom, and where they are.
-    pub fn companion_pictures(
-        &self,
-        shown: Shown,
-    ) -> impl Iterator<Item = (&MemoryRenderBuffer, Rectangle<f64, Logical>)> {
-        let visible = match shown {
+    fn companion_shows(&self, shown: Shown) -> bool {
+        match shown {
             Shown::Pointer => self.companion_visible(),
             Shown::Caret => self.companion.caret.is_some(),
-        };
+            Shown::Always => !self.is_locked() && !self.screenshot_ui.is_open(),
+        }
+    }
+
+    /// The pictures of these kinds that are visible now, from top to bottom, and where they are.
+    pub fn companion_pictures<'a>(
+        &'a self,
+        kinds: &[Shown],
+    ) -> impl Iterator<Item = (&'a MemoryRenderBuffer, Rectangle<f64, Logical>)> + 'a {
+        let visible: Vec<Shown> = kinds
+            .iter()
+            .copied()
+            .filter(|shown| self.companion_shows(*shown))
+            .collect();
         let pointer = self.seat.get_pointer().unwrap().current_location();
         let layers = self.companion.layers.values().rev();
         layers
-            .filter(move |layer| visible && layer.shown == shown)
+            .filter(move |layer| visible.contains(&layer.shown))
             .map(move |layer| {
                 let mut area = layer.area.to_f64();
                 if layer.anchor == Anchor::Pointer {
@@ -552,18 +569,34 @@ impl Niri {
             })
     }
 
-    /// The output whose refresh the companion draws for: the one with the pointer, or the one with
-    /// the caret when only pictures of that kind are visible.
+    /// The output whose refresh the companion draws for: the one with the pointer, unless only
+    /// other pictures are visible. Then it is the one with the caret or the topmost picture.
     fn companion_output(&self) -> Option<Output> {
-        let caret = self.companion.caret.as_ref();
-        let caret = caret.filter(|_| self.companion.draws(Shown::Caret));
-        match caret {
-            Some(caret) if !(self.companion_visible() && self.companion.draws(Shown::Pointer)) => {
-                Some(caret.output.clone())
-            }
-            _ if self.companion_visible() => self.output_under_cursor(),
-            _ => None,
+        let pointer = self.companion_visible();
+        if pointer && self.companion.draws(Shown::Pointer) {
+            return self.output_under_cursor();
         }
+        if self.companion.draws(Shown::Caret) {
+            if let Some(caret) = &self.companion.caret {
+                return Some(caret.output.clone());
+            }
+        }
+        self.companion_pictures(&[Shown::Always])
+            .find_map(|(_, area)| self.output_showing_most_of(area))
+            .or_else(|| self.output_under_cursor().filter(|_| pointer))
+    }
+
+    fn output_showing_most_of(&self, area: Rectangle<f64, Logical>) -> Option<Output> {
+        let shared = |output: &Output| {
+            let screen = self.global_space.output_geometry(output)?.to_f64();
+            let part = area.intersection(screen)?;
+            Some(part.size.w * part.size.h)
+        };
+        self.global_space
+            .outputs()
+            .filter_map(|output| Some((output, shared(output)?)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(output, _)| output.clone())
     }
 
     /// Tell a companion that asked for it that the output it draws for has been drawn.
@@ -586,9 +619,8 @@ impl Niri {
             self.queue_redraw_all();
             return;
         }
-        let areas: Vec<_> = [Shown::Pointer, Shown::Caret]
-            .into_iter()
-            .flat_map(|shown| self.companion_pictures(shown))
+        let areas: Vec<_> = self
+            .companion_pictures(&Shown::ALL)
             .map(|picture| picture.1)
             .collect();
         let outputs: Vec<Output> = self

@@ -297,6 +297,7 @@ fn nonsense_disconnects_only_the_companion() {
         json!({"width": 1 << 30, "height": 1 << 30}),
         json!({"x": i32::MIN}),
         json!({"anchor": "moon"}),
+        json!({"shown": "never"}),
     ] {
         cases.push(image(change));
     }
@@ -336,6 +337,10 @@ fn the_companion_learns_what_the_pointer_does() {
         .collect();
     assert_eq!(kinds, ["hello", "look", "output", "motion"]);
     assert_eq!(said[0]["hello"]["protocol"], 1);
+    assert_eq!(
+        said[0]["hello"]["shown"],
+        json!(["pointer", "caret", "always"])
+    );
     assert_eq!(
         said[1]["look"],
         json!({"visible": true, "shape": "default"})
@@ -949,6 +954,58 @@ fn caret_pictures_need_a_caret_and_not_the_pointer() {
     t.text_input.commit();
     f.double_roundtrip(t.id);
     assert_eq!(on_output(&mut f, &first), []);
+}
+
+#[test]
+fn a_picture_can_stay_without_pointer_and_caret() {
+    let (mut f, first, second) = fixture();
+    let mut c = Companion::attach(&mut f);
+    let ordinary = drawn(&mut f, &first);
+    let free = json!({
+        "layer": 1, "width": 77, "height": 9, "x": 1300, "y": 50, "anchor": "screen", "shown": "always",
+    });
+    c.show(&mut f, free);
+    assert_eq!(drawn(&mut f, &first), ordinary);
+    let place = [area(20, 50, 77, 9)];
+    for visibility in [
+        PointerVisibility::Visible,
+        PointerVisibility::Hidden,
+        PointerVisibility::Disabled,
+    ] {
+        f.niri().pointer_visibility = visibility;
+        assert_eq!(on_output(&mut f, &second), place);
+        assert_eq!(on_output(&mut f, &first), []);
+    }
+
+    // It keeps time with the output it is on, although the pointer is on the other one.
+    for visibility in [PointerVisibility::Hidden, PointerVisibility::Visible] {
+        f.niri().pointer_visibility = visibility;
+        c.heard();
+        c.send(&mut f, b"{\"frame\": {}}\n");
+        let heard = c.heard();
+        let answers = heard.iter().filter(|m| m.get("frame").is_some());
+        assert_eq!(answers.count(), 1);
+    }
+
+    c.send(&mut f, b"{\"clear\": {\"layer\": 1}}\n");
+    assert_eq!(on_output(&mut f, &second), []);
+}
+
+#[test]
+fn pictures_below_the_pointer_are_stacked_by_layer() {
+    let (mut f, first, _, mut c, _t) = typing();
+    let picture = |layer: u8, width: i32, shown: &str| {
+        json!({
+            "layer": layer, "width": width, "height": 9, "x": 632, "y": 50, "anchor": "screen", "shown": shown,
+        })
+    };
+    let (caret, free) = (area(632, 50, 77, 9), area(632, 50, 78, 9));
+    c.show(&mut f, picture(3, 77, "caret"));
+    c.show(&mut f, picture(2, 78, "always"));
+    assert_eq!(on_output(&mut f, &first), [caret, free]);
+    c.send(&mut f, b"{\"clear\": {\"layer\": 2}}\n");
+    c.show(&mut f, picture(4, 78, "always"));
+    assert_eq!(on_output(&mut f, &first), [free, caret]);
 }
 
 #[test]

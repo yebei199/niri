@@ -25,7 +25,7 @@ the global coordinate space.
 
 | Key | Fields |
 | --- | --- |
-| `hello` | `protocol`, now 1 |
+| `hello` | `protocol`, now 1. `shown`: what a picture can have as `shown`, see below. Without the field, only `pointer` is certain |
 | `look` | `visible`: whether niri would show a mouse pointer now. `shape`: the cursor name the application asked for, `custom` for its own surface, or `hidden` |
 | `output` | The output under the pointer: `name`, `x`, `y`, `width`, `height`, `scale`, `refresh_us` |
 | `motion` | `t`, `x`, `y`, `dx`, `dy`. At most once per round of niri's event loop |
@@ -73,7 +73,7 @@ bytes follow the line. Both sides skip what they do not know.
 | `x`, `y` | Top left corner in logical pixels, relative to the hotspot or to the screen |
 | `anchor` | `pointer` (default) moves with the pointer. `screen` stays at a global position |
 | `layer` | 0 (default) to 7. Higher layers cover lower ones. A new picture replaces the one in its layer |
-| `shown` | `pointer` (default): instead of the ordinary pointer. `caret`: while there is a caret, whether or not the pointer is hidden |
+| `shown` | `pointer` (default): instead of the ordinary pointer. `caret`: while there is a caret, whether or not the pointer is hidden. `always`: until the companion clears or replaces it. A value that `hello` does not list disconnects the companion |
 
 `shown` and `anchor` are independent. A picture at the caret usually has the anchor
 `screen`. To follow a caret that moves, send it again with the new position.
@@ -84,15 +84,16 @@ message disconnects the companion.
 
 `{"frame": {}}` asks for one `frame` message after the output under the pointer has
 been drawn, at most once per refresh. Send it along with a picture to animate
-in step with the screen. While `caret` pictures are visible and no `pointer` ones
-are, the output with the caret counts instead. The request stays pending while
-neither the pointer nor a `caret` picture is visible.
+in step with the screen. While no `pointer` picture is visible, the output with
+the caret counts instead if there is a `caret` picture, and otherwise the one
+with the topmost `always` picture. The request stays pending while neither the
+pointer nor any picture is visible.
 
-Pictures replace every pointer shape an application asks for. They give way
+`pointer` pictures replace every pointer shape an application asks for. They give way
 to a hidden pointer, a tablet cursor, the lock screen and the screenshot UI.
 Captures that include the pointer include the pictures.
 
-Pictures for the caret give way only to the lock screen and the screenshot UI.
-They are below the pointer, whatever draws it and whatever their layer. They are in
+`caret` and `always` pictures give way only to the lock screen and the screenshot
+UI. They are below the pointer, whatever draws it and whatever their layer. They are in
 captures that draw the pointer into a whole output. Where the pointer is captured
 on its own, as in screencasts over PipeWire, they are left out.

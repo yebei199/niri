@@ -4351,12 +4351,12 @@ impl Niri {
         &self,
         renderer: &mut R,
         output: &Output,
-        shown: Shown,
+        kinds: &[Shown],
         push: &mut dyn FnMut(PointerRenderElements<R>),
     ) {
         let scale = Scale::from(output.current_scale().fractional_scale());
         let screen = self.global_space.output_geometry(output).unwrap().to_f64();
-        for (buffer, area) in self.companion_pictures(shown) {
+        for (buffer, area) in self.companion_pictures(kinds) {
             if !area.overlaps(screen) {
                 continue;
             }
@@ -4375,8 +4375,8 @@ impl Niri {
         }
     }
 
-    /// Render the pointer unless it is hidden, and below it what the companion shows at the caret.
-    fn render_pointer_and_caret<R: NiriRenderer>(
+    /// Render the pointer unless it is hidden, and below it the companion's other pictures.
+    fn render_pointer_and_pictures<R: NiriRenderer>(
         &self,
         renderer: &mut R,
         output: &Output,
@@ -4385,7 +4385,7 @@ impl Niri {
         if self.pointer_visibility.is_visible() {
             self.render_pointer(renderer, output, push);
         }
-        self.render_companion(renderer, output, Shown::Caret, push);
+        self.render_companion(renderer, output, &Shown::BELOW_POINTER, push);
     }
 
     pub fn render_pointer<R: NiriRenderer>(
@@ -4412,7 +4412,7 @@ impl Niri {
 
         let companion = self.companion.draws(Shown::Pointer) && self.companion_visible();
         if companion {
-            self.render_companion(renderer, output, Shown::Pointer, push);
+            self.render_companion(renderer, output, &[Shown::Pointer], push);
         }
 
         match render_cursor {
@@ -4988,7 +4988,7 @@ impl Niri {
 
         // The pointer goes on the top.
         if include_pointer {
-            self.render_pointer_and_caret(ctx.renderer, output, &mut |elem| push(elem.into()));
+            self.render_pointer_and_pictures(ctx.renderer, output, &mut |elem| push(elem.into()));
         }
 
         // Next, the screen transition texture.
